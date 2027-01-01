@@ -1,0 +1,30 @@
+threshold:
+  max_visits: 50
+  window_seconds: 3600  # adjust to match your actual scan/jail window
+
+ssh_ban:
+  paths:
+    - "Failed password"
+    - "Invalid user"
+
+allowlist:
+  ips: []  # add your home/VPN/droplet IPs once you wire allowlisting
+
+other_codes:
+  codes:
+    - "404"
+    - "403"
+    - "400"
+
+immediate_ban:
+  paths:
+    - "cgi-bin"
+    - "\.env"
+    - "\.git"
+    - "wp-admin"
+    - "xmlrpc\.php"
+    - "config\.php"
+    - "wp-login\.php"
+  user_agents:
+    - ""
+    - "-"

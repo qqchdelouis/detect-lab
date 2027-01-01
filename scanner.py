@@ -7,32 +7,67 @@ import os
 import re
 from collections import Counter
 
+from pathlib import Path
 
-def analyze_security_logs(LOG_FILE_PATH):
-    IMMEDIATE_FAILED_THRESHOLD = 0 # Adjust threshold for bots attempting to access hidden files
-    EXTENDED_FAILED_THRESHOLD  = 50 # Seuil d'alerte
+
+# Source des données.
+BASE_DIR = Path(__file__).resolve().parent
+# Règles d’analyse
+RULES_FILE = BASE_DIR / "rules.yaml"
+# Données d’entraînement actuelles
+LOG_FILE = BASE_DIR / "tests" / "tests.log"
+# À remplacer une fois que la fusion via l'API sera disponible
+# LOG_FILE = Path("/var/lib/detect-lab/merged.log")
+
+
+# Chargement des règles
+def load_rules(path=RULES_FILE):
+    if not path.exists():
+        return {}
+    with path.open("r", encoding="utf-8") as handle:
+        data = yaml.safe_load(handle)
+    return data if isinstance(data, dict) else {}
+
+
+def run_scanner(LOG_FILE_PATH, max_visits, window_seconds, allow_ips, ssh_bad_paths, other_ban_codes, bad_paths, bad_agents):
+  """Examine les visites par adresse IP pour possible quarantaine.
+
+  Lit, via une API sécurisée, des lignes de fichiers journaux correspondant
+  au trafic vers plusieurs serveurs d’applications Web..
+
+  Args:
+    LOG_FILE_PATH  : Données d’entraînement actuelles.
+    max_visits     : maximal numéro de visites
+    window_seconds : Durant cette période 
+    allow_ips      : Liste blanche d’adresses IP
+    ssh_bad_paths  : Entraîne des bannissements SSH
+    bad_paths      : Fichiers ou chemins masqués
+    bad_agents     : Utilisation d’agents utilisateur vides
+
+  Retours:
+    Deux tableaux Bash contenant des adresses IP, destinés à être traités 
+    par Fail2ban via une boucle « for » en Bash.
+  """
+    IMMEDIATE_FAILED_THRESHOLD = 0 # Limite d’accès aux fichiers masqués
+    EXTENDED_FAILED_THRESHOLD  = max_visits # Limite d'alerte
 
     print("[*] Analyse des logs en cours (Ligne par ligne)...")
 
     # 2. SSH Regex ciblée pour attraper l'IP UNIQUEMENT lors d'un échec de connexion
     # S'adapte aux lignes contenant "Failed password" ou "rejected"
-    brute_force_pattern = re.compile(r"(?:Failed password|Invalid user).*from (\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})") #Auth.log
+    ssh_brute_force_paths = [i for i in ssh_bad_paths]
+    combined_ssh_paths = "|".join(ssh_brute_force_paths)
+    brute_force_pattern = re.compile(r"(?:" + combined_ssh_paths + ").*from (\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})") #Auth.log
     # nginx Regex
     nginx_ip_pattern = re.compile(r"^(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})") #Nginx
-    # Apache Regex - Combined Log format
+    # Apache Regex - Format de journal combiné
     # Group 1 = IP, Group 2 = Request Method, Group 3 = URL Path, Group 4 = HTTP Status
     apache_regex = r'^(\S+) \S+ \S+ \[\S+ [+-]\d+\] "(\S+) (\S+) HTTP/\d\.\d" (\d{3})'
-    # Specific path keywords that indicate deliberate reconnaissance
-    hostile_keywords = [
-        r'\.env', 
-        r'wp-admin', 
-        r'wp-login\.php', 
-        r'config\.php', 
-        r'\.git', 
-        r'xmlrpc\.php',
-        r'QlyzeBot'
-    ]
-    # Alt nginx and Apache regex
+    # Mots-clés indiquant une phase de reconnaissance
+    # Ne contient pas d'espaces dans l'User-Agent
+    # par example : user_agent.strip() in ("", "-")
+    hostile_keywords = [i for i in bad_paths]
+    # Alternative pour nginx et Apache Regex
     combined_keywords = "|".join(hostile_keywords)
     MALICIOUS_REGEX = re.compile(
         rf'^([0-9a-fA-F.:]+)[^\s]*\s+.*?(?:{combined_keywords})\b', 
@@ -47,13 +82,14 @@ def analyze_security_logs(LOG_FILE_PATH):
         # 3 & 4. Lecture ligne par ligne et comptage en temps réel
         with open(LOG_FILE_PATH, "r") as file:
             for line in file:
-                # SSH match
+                # TODO : Consolider, en prévoyant un seul fichier journal.
+                # Des éléments qui correspondent à SSH.
                 if LOG_FILE_PATH == '/var/log/auth.log':
                     match = brute_force_pattern.search(line)
                     if match:
                         ip_address = match.group(1)
                         ip_counts[ip_address] += 1  # On incrémente directement le Counter
-                # nginx match
+                # Des éléments qui correspondent à nginx.
                 if LOG_FILE_PATH == '/var/log/nginx/access.log':
                     match_1 = nginx_ip_pattern.match(line)
                     match_2 = re.search(MALICIOUS_REGEX, line)
@@ -63,18 +99,18 @@ def analyze_security_logs(LOG_FILE_PATH):
                     if match_2:
                         ip_address = match_2.group(1)
                         immediate_ban[ip_address] += 1  # On incrémente directement le Counter
-                # Apache match
+                # Des éléments qui correspondent à l'Apache.
                 if LOG_FILE_PATH == '/var/log/apache2/access.log':
                     match_1 = re.search(apache_regex, line)
                     match_2 = re.search(MALICIOUS_REGEX, line)
                     if match_1:
-                        if match_1.group(4) in ['404', '403', '400']:
+                        if match_1.group(4) in other_ban_codes:
                             ip_address = match_1.group(1)
                             immediate_ban[ip_address] += 1 # On incrémente directement le Counter
                     elif match_2:
                         ip_address = match_2.group(1)
                         immediate_ban[ip_address] += 1 # On incrémente directement le Counter
-        # ip_counts report-back :
+        # ip_counts compte-rendu :
         print("\n[+] Rapport d'analyse de sécurité - Seuil dépassé :")
         print("-" * 40)
         print("\n∑ : " + str(len(ip_counts)) + " adresses IP évaluées\n")
@@ -89,7 +125,7 @@ def analyze_security_logs(LOG_FILE_PATH):
                 suspicious_activity_detected = True
         if not suspicious_activity_detected:
             print("[INFO] Aucune anomalie détectée. Toutes les IP sont sous le seuil critique.")
-        # immediate_ban report-back :
+        # immediate_ban compte-rendu :
         print("\n[+] Rapport d'analyse de sécurité - Interdiction immédiate :")
         print("-" * 40)
         print("\n∑ : " + str(len(immediate_ban)) + " adresses IP évaluées\n")
@@ -111,34 +147,38 @@ def analyze_security_logs(LOG_FILE_PATH):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) > 1:
-        LOG_FILE_PATH = sys.argv[1]
-    else:
-        # Fallback to a local mock file in the same directory for testing
-        print("Which log file do you wish to scan ?")
-        print(" - /var/log/auth.log")
-        print(" - /var/log/nginx/access.log")
-        print(" - /var/log/apache2/access.log")
-        LOG_FILE_PATH = input('Please provide the full path and log file to be scanned ?\n')
+    # des règles
+    rules           = load_rules()
+    threshold       = rules.get("threshold", {})
+    max_visits      = threshold.get("max_visits", 50)
+    window_seconds  = threshold.get("window_seconds", 3600)
+    ssh_bans        = rules.get("ssh_ban", {})
+    ssh_bad_paths   = ssh_bans.get("paths") or []
+    other_codes     = rules.get("other_codes", {})
+    other_ban_codes = other_codes.get("codes") or []
+    allowlist       = rules.get("allowlist", {})
+    allow_ips       = allowlist.get("ips") or []
+    immediate       = rules.get("immediate_ban", {})
+    bad_paths       = immediate.get("paths") or []
+    bad_agents      = immediate.get("user_agents") or [] # pas encore utilisé
+
+    LOG_FILE_PATH   = LOG_FILE
     # Contrôle de sécurité : vérifiez que le fichier existe bien avant d’exécuter l’analyseur de regex.
     if not os.path.isfile(LOG_FILE_PATH):
-        print(f"[!] Erreur : Le chemin spécifié n'est pas un fichier valide : {LOG_FILE_PATH}")
+        print(f"[!] Erreur : Le chemin d’accès ne correspond pas à un fichier valide : {LOG_FILE_PATH}")
         sys.exit(1)
-    bad_ips = analyze_security_logs(LOG_FILE_PATH)
-    # if isinstance(bad_ips, dict):
-    #     ip_strings = [str(ip) for ip in bad_ips.keys()]
-    # else:
-    #     ip_strings = [str(item[0]) if isinstance(item, tuple) else str(item) for item in bad_ips]
-    # print(" ".join(ip_strings)) # Génère une liste propre, séparée par des espaces, pour Bash
-    # processing ban_list_counts
-    counted_ips = ["'" + ip + "'" for ip in bad_ips[0]]
-    bash_command = "BAD_IPS=(" + " ".join(counted_ips) + ")"
+    bad_ips = run_scanner(LOG_FILE_PATH, max_visits, window_seconds, allow_ips, ssh_bad_paths, bad_paths, bad_agents)
+
+    # Procéder avec des ban_list_counts
+    counted_ips     = ["'" + ip + "'" for ip in bad_ips[0]]
+    bash_command    = "BAD_IPS=(" + " ".join(counted_ips) + ")"
     print("-" * 40)
     print("\nBAD_IPS : Seuil dépassé :")
     print(bash_command)
-    # processing ban_list_immediate
-    immediate_ips = ["'" + ip + "'" for ip in bad_ips[1]]
-    bash_command = "BAD_IPS=(" + " ".join(immediate_ips) + ")"
+
+    # Procéder avec des ban_list_immediate
+    immediate_ips   = ["'" + ip + "'" for ip in bad_ips[1]]
+    bash_command    = "BAD_IPS=(" + " ".join(immediate_ips) + ")"
     print("-" * 40)
     print("\nBAD_IPS : Interdiction immédiate :")
     print(bash_command)
