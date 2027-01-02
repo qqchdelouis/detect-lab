@@ -19,12 +19,12 @@ other_codes:
 immediate_ban:
   paths:
     - "cgi-bin"
-    - "\.env"
-    - "\.git"
+    - "/.env"
+    - "/.git"
     - "wp-admin"
-    - "xmlrpc\.php"
-    - "config\.php"
-    - "wp-login\.php"
+    - "xmlrpc.php"
+    - "config.php"
+    - "wp-login.php"
   user_agents:
     - ""
     - "-"
